@@ -10,6 +10,7 @@ const (
 	metricsSubsystem = "messages"
 
 	metricMessagesTotal           = "total"
+	metricTransitionsTotal        = "transitions_total"
 	metricCacheHits               = "cache_hits_total"
 	metricCacheMisses             = "cache_misses_total"
 	metricLimiterChecksTotal      = "limiter_checks_total"
@@ -18,6 +19,8 @@ const (
 	metricLimiterQueryErrorsTotal = "limiter_query_errors_total"
 
 	labelState  = "state"
+	labelFrom   = "from"
+	labelTo     = "to"
 	labelResult = "result"
 	labelCheck  = "check"
 
@@ -30,7 +33,8 @@ const (
 )
 
 type metrics struct {
-	totalCounter *prometheus.CounterVec
+	totalCounter      *prometheus.CounterVec
+	transitionsCounter *prometheus.CounterVec
 
 	cacheHits   prometheus.Counter
 	cacheMisses prometheus.Counter
@@ -49,6 +53,13 @@ func newMetrics() *metrics {
 			Name:      metricMessagesTotal,
 			Help:      "Total number of messages by state",
 		}, []string{labelState}),
+
+		transitionsCounter: promauto.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      metricTransitionsTotal,
+			Help:      "Total number of message state transitions by from/to states",
+		}, []string{labelFrom, labelTo}),
 
 		cacheHits: promauto.NewCounter(prometheus.CounterOpts{
 			Namespace: metricsNamespace,
@@ -95,6 +106,12 @@ func newMetrics() *metrics {
 
 func (m *metrics) IncTotal(state string) {
 	m.totalCounter.WithLabelValues(state).Inc()
+}
+
+// ObserveTransition records a state transition from one state to another.
+// Both successful transitions and rejected regressions are recorded for observability.
+func (m *metrics) ObserveTransition(from, to ProcessingState) {
+	m.transitionsCounter.WithLabelValues(string(from), string(to)).Inc()
 }
 
 func (m *metrics) IncCache(hit bool) {

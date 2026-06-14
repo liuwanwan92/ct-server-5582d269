@@ -93,7 +93,7 @@ func (s *Service) SelectPending(deviceID string, order Order) ([]Message, error)
 func (s *Service) UpdateState(device *devices.Device, message MessageStateInput) error {
 	existing, err := s.messages.get(
 		*new(SelectFilter).WithExtID(message.ID).WithDeviceID(device.ID),
-		*new(SelectOptions).IncludeContent(),
+		*new(SelectOptions).IncludeContent().IncludeRecipients(),
 	)
 	if err != nil {
 		return err
@@ -101,6 +101,22 @@ func (s *Service) UpdateState(device *devices.Device, message MessageStateInput)
 
 	if message.State == ProcessingStatePending {
 		message.State = ProcessingStateProcessed
+	}
+
+	previousState := existing.State
+
+	// Detect and prevent state regression: if the reported state has a lower rank
+	// than the current state (e.g., Sent → Processed after device reconnect),
+	// ignore the update to prevent the message from appearing to go backwards.
+	if stateRank(previousState) > stateRank(message.State) {
+		s.logger.Warn("state regression ignored",
+			zap.String("message_id", message.ID),
+			zap.String("device_id", device.ID),
+			zap.String("previous_state", string(previousState)),
+			zap.String("reported_state", string(message.State)),
+		)
+		s.metrics.ObserveTransition(previousState, message.State)
+		return nil
 	}
 
 	existing.State = message.State
@@ -115,7 +131,7 @@ func (s *Service) UpdateState(device *devices.Device, message MessageStateInput)
 			}
 		},
 	)
-	existing.Recipients = s.recipientsStateToModel(message.Recipients, existing.IsHashed)
+	existing.Recipients = s.recipientsStateToModel(message.Recipients, existing.IsHashed, existing.Recipients)
 
 	if updErr := s.messages.UpdateState(&existing); updErr != nil {
 		return updErr
@@ -136,6 +152,14 @@ func (s *Service) UpdateState(device *devices.Device, message MessageStateInput)
 	}
 	s.hashingWorker.Enqueue(existing.ID)
 	s.metrics.IncTotal(string(existing.State))
+
+	s.logger.Info("message state updated",
+		zap.String("message_id", message.ID),
+		zap.String("device_id", device.ID),
+		zap.String("previous_state", string(previousState)),
+		zap.String("new_state", string(message.State)),
+	)
+	s.metrics.ObserveTransition(previousState, message.State)
 
 	return nil
 }
@@ -197,6 +221,12 @@ func (s *Service) GetState(userID string, id string) (*MessageState, error) {
 		return nil, err
 	}
 
+	s.logger.Debug("message state retrieved",
+		zap.String("message_id", id),
+		zap.String("device_id", state.DeviceID),
+		zap.String("state", string(state.State)),
+	)
+
 	if cacheErr := s.cache.Set(context.Background(), userID, id, state); cacheErr != nil {
 		s.logger.Warn("failed to cache message", zap.String("id", id), zap.Error(cacheErr))
 	}
@@ -232,6 +262,13 @@ func (s *Service) Enqueue(
 	if insErr := s.messages.Insert(msg); insErr != nil {
 		return state, insErr
 	}
+
+	s.logger.Info("message enqueued",
+		zap.String("message_id", msg.ExtID),
+		zap.String("device_id", device.ID),
+		zap.String("state", string(msg.State)),
+		zap.Int("recipients", len(msg.Recipients)),
+	)
 
 	if cacheErr := s.cache.Set(
 		context.Background(),
@@ -322,7 +359,13 @@ func (s *Service) prepareMessage(
 
 /////////////////////////////////////////////////////////////////////////////
 
-func (s *Service) recipientsStateToModel(input []smsgateway.RecipientState, hash bool) []messageRecipientModel {
+func (s *Service) recipientsStateToModel(input []smsgateway.RecipientState, hash bool, existingRecipients []messageRecipientModel) []messageRecipientModel {
+	// Build a map of existing recipient states for regression detection.
+	existingStates := make(map[string]ProcessingState, len(existingRecipients))
+	for _, r := range existingRecipients {
+		existingStates[r.PhoneNumber] = r.State
+	}
+
 	output := make([]messageRecipientModel, len(input))
 
 	for i, v := range input {
@@ -334,6 +377,13 @@ func (s *Service) recipientsStateToModel(input []smsgateway.RecipientState, hash
 
 		if v.State == smsgateway.ProcessingStatePending {
 			v.State = smsgateway.ProcessingStateProcessed
+		}
+
+		// Prevent per-recipient state regression (e.g., Sent → Processed).
+		if existing, ok := existingStates[phoneNumber]; ok {
+			if stateRank(existing) > stateRank(ProcessingState(v.State)) {
+				v.State = smsgateway.ProcessingState(existing)
+			}
 		}
 
 		if hash {

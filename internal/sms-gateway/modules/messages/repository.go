@@ -110,6 +110,11 @@ func (r *Repository) listPending(deviceID string, order Order) ([]messageModel, 
 	return messages, err
 }
 
+// ListForTest exposes the internal list method for testing purposes.
+func (r *Repository) ListForTest(filter SelectFilter, options SelectOptions) ([]messageModel, int64, error) {
+	return r.list(filter, options)
+}
+
 func (r *Repository) get(filter SelectFilter, options SelectOptions) (messageModel, error) {
 	messages, _, err := r.list(filter, options)
 	if err != nil {
@@ -194,10 +199,14 @@ func (r *Repository) HashProcessed(ctx context.Context, ids []uint64) (int64, er
 }
 
 func (r *Repository) Cleanup(ctx context.Context, until time.Time) (int64, error) {
+	now := time.Now()
 	res := r.db.
 		WithContext(ctx).
-		Where("state <> ?", ProcessingStatePending).
-		Where("created_at < ?", until).
+		Where(
+			"(state <> ? AND created_at < ?) OR (state = ? AND valid_until IS NOT NULL AND valid_until < ?)",
+			ProcessingStatePending, until,
+			ProcessingStatePending, now,
+		).
 		Delete(new(messageModel))
 	return res.RowsAffected, res.Error
 }

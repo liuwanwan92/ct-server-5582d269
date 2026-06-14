@@ -26,6 +26,27 @@ const (
 	MessageTypeData MessageType = "Data"
 )
 
+// stateOrder defines the monotonic progression of message delivery states.
+// Higher values represent further progress in the delivery pipeline.
+// Used by stateRank to detect and prevent state regression (e.g., Sent → Processed).
+var stateOrder = map[ProcessingState]int{
+	ProcessingStatePending:   0,
+	ProcessingStateProcessed: 1,
+	ProcessingStateSent:      2,
+	ProcessingStateDelivered: 3,
+	ProcessingStateFailed:    4,
+}
+
+// stateRank returns the ordinal position of a state in the delivery pipeline.
+// Returns -1 for unknown states.
+// The ordering is: Pending(0) < Processed(1) < Sent(2) < Delivered(3); Failed(4) is a terminal state.
+func stateRank(s ProcessingState) int {
+	if rank, ok := stateOrder[s]; ok {
+		return rank
+	}
+	return -1
+}
+
 type messageModel struct {
 	models.SoftDeletableModel
 
