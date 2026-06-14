@@ -93,7 +93,7 @@ func (s *Service) SelectPending(deviceID string, order Order) ([]Message, error)
 func (s *Service) UpdateState(device *devices.Device, message MessageStateInput) error {
 	existing, err := s.messages.get(
 		*new(SelectFilter).WithExtID(message.ID).WithDeviceID(device.ID),
-		*new(SelectOptions).IncludeContent(),
+		*new(SelectOptions).IncludeContent().IncludeRecipients(),
 	)
 	if err != nil {
 		return err
@@ -103,23 +103,88 @@ func (s *Service) UpdateState(device *devices.Device, message MessageStateInput)
 		message.State = ProcessingStateProcessed
 	}
 
-	existing.State = message.State
-	existing.States = lo.MapToSlice(
-		message.States,
-		func(key string, value time.Time) messageStateModel {
-			return messageStateModel{
+	oldState := existing.State
+	newState := message.State
+
+	msgStateChanged := false
+	if oldState == newState {
+		s.logger.Debug("state update is no-op",
+			zap.String("message_id", message.ID),
+			zap.String("device_id", device.ID),
+			zap.String("state", string(oldState)),
+		)
+		s.metrics.IncStateTransition(string(oldState), string(newState), resultNoop)
+	} else if IsValidTransition(oldState, newState) {
+		existing.State = newState
+		msgStateChanged = true
+		s.logger.Info("message state transition",
+			zap.String("message_id", message.ID),
+			zap.String("device_id", device.ID),
+			zap.String("from", string(oldState)),
+			zap.String("to", string(newState)),
+		)
+		s.metrics.IncStateTransition(string(oldState), string(newState), resultApplied)
+	} else {
+		s.logger.Warn("backward state transition rejected",
+			zap.String("message_id", message.ID),
+			zap.String("device_id", device.ID),
+			zap.String("current", string(oldState)),
+			zap.String("attempted", string(newState)),
+		)
+		s.metrics.IncStateTransition(string(oldState), string(newState), resultRejected)
+	}
+
+	// Build existing recipient state map
+	existingRecipients := make(map[string]ProcessingState, len(existing.Recipients))
+	for _, r := range existing.Recipients {
+		existingRecipients[r.PhoneNumber] = r.State
+	}
+
+	// Validate per-recipient transitions
+	originalRecipients := existing.Recipients
+	validRecipients := s.validateRecipientTransitions(device.ID, message, existingRecipients)
+
+	// Filter state history to only include valid forward entries
+	var validStates []messageStateModel
+	for key, value := range message.States {
+		state := ProcessingState(key)
+		if IsForwardTransition(oldState, state) || (msgStateChanged && state == newState) {
+			validStates = append(validStates, messageStateModel{
 				ID:        0,
 				MessageID: existing.ID,
-				State:     ProcessingState(key),
+				State:     state,
 				UpdatedAt: value,
-			}
-		},
-	)
-	existing.Recipients = s.recipientsStateToModel(message.Recipients, existing.IsHashed)
+			})
+		}
+	}
+	existing.States = validStates
+
+	existing.Recipients = validRecipients
+
+	if !msgStateChanged && len(validRecipients) == 0 && len(validStates) == 0 {
+		return nil
+	}
 
 	if updErr := s.messages.UpdateState(&existing); updErr != nil {
 		return updErr
 	}
+
+	// Merge valid transitions into the full recipient list for cache
+	updatedMap := make(map[string]messageRecipientModel, len(validRecipients))
+	for _, r := range validRecipients {
+		updatedMap[r.PhoneNumber] = r
+	}
+	merged := make([]messageRecipientModel, len(originalRecipients))
+	for i, r := range originalRecipients {
+		if upd, ok := updatedMap[r.PhoneNumber]; ok {
+			merged[i] = upd
+			merged[i].ID = r.ID
+			merged[i].MessageID = r.MessageID
+		} else {
+			merged[i] = r
+		}
+	}
+	existing.Recipients = merged
 
 	state, err := existing.toStateDomain()
 	if err != nil {
@@ -135,7 +200,10 @@ func (s *Service) UpdateState(device *devices.Device, message MessageStateInput)
 		s.logger.Warn("failed to cache message", zap.String("id", existing.ExtID), zap.Error(cacheErr))
 	}
 	s.hashingWorker.Enqueue(existing.ID)
-	s.metrics.IncTotal(string(existing.State))
+
+	if msgStateChanged {
+		s.metrics.IncTotal(string(existing.State))
+	}
 
 	return nil
 }
@@ -348,6 +416,50 @@ func (s *Service) recipientsStateToModel(input []smsgateway.RecipientState, hash
 	}
 
 	return output
+}
+
+func (s *Service) validateRecipientTransitions(
+	deviceID string,
+	message MessageStateInput,
+	existingRecipients map[string]ProcessingState,
+) []messageRecipientModel {
+	var valid []messageRecipientModel
+
+	for _, v := range message.Recipients {
+		phoneNumber := v.PhoneNumber
+		if len(phoneNumber) > 0 && phoneNumber[0] != '+' {
+			phoneNumber = "+" + phoneNumber
+		}
+
+		if v.State == smsgateway.ProcessingStatePending {
+			v.State = smsgateway.ProcessingStateProcessed
+		}
+
+		newState := ProcessingState(v.State)
+		oldState, exists := existingRecipients[phoneNumber]
+		if !exists {
+			continue
+		}
+
+		if oldState == newState {
+			continue
+		}
+
+		if !IsValidTransition(oldState, newState) {
+			s.logger.Warn("backward recipient state transition rejected",
+				zap.String("message_id", message.ID),
+				zap.String("device_id", deviceID),
+				zap.String("phone_number", phoneNumber),
+				zap.String("current", string(oldState)),
+				zap.String("attempted", string(newState)),
+			)
+			continue
+		}
+
+		valid = append(valid, newMessageRecipient(phoneNumber, newState, v.Error))
+	}
+
+	return valid
 }
 
 func cleanPhoneNumber(input string) (string, error) {

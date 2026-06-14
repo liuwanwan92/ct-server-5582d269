@@ -16,13 +16,19 @@ const (
 	metricLimiterRefreshesTotal   = "limiter_refreshes_total"
 	metricLimiterBatchSize        = "limiter_batch_size"
 	metricLimiterQueryErrorsTotal = "limiter_query_errors_total"
+	metricStateTransitionsTotal   = "state_transitions_total"
 
 	labelState  = "state"
 	labelResult = "result"
 	labelCheck  = "check"
+	labelFrom   = "from"
+	labelTo     = "to"
 
-	resultAllowed = "allowed"
-	resultLimited = "limited"
+	resultAllowed  = "allowed"
+	resultLimited  = "limited"
+	resultApplied  = "applied"
+	resultRejected = "rejected"
+	resultNoop     = "noop"
 
 	checkMaxPending    = "max_pending"
 	checkMaxPendingAge = "max_pending_age"
@@ -39,6 +45,8 @@ type metrics struct {
 	limiterRefreshesTotal prometheus.Counter
 	limiterBatchSize      prometheus.Gauge
 	limiterQueryErrors    *prometheus.CounterVec
+
+	stateTransitions *prometheus.CounterVec
 }
 
 func newMetrics() *metrics {
@@ -90,6 +98,13 @@ func newMetrics() *metrics {
 			Name:      metricLimiterQueryErrorsTotal,
 			Help:      "Total number of limiter query errors by check type",
 		}, []string{labelCheck}),
+
+		stateTransitions: promauto.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      metricStateTransitionsTotal,
+			Help:      "Total number of state transitions by from/to state and result",
+		}, []string{labelFrom, labelTo, labelResult}),
 	}
 }
 
@@ -123,4 +138,8 @@ func (m *metrics) SetLimiterBatchSize(size int) {
 
 func (m *metrics) IncLimiterQueryError(check string) {
 	m.limiterQueryErrors.WithLabelValues(check).Inc()
+}
+
+func (m *metrics) IncStateTransition(from, to, result string) {
+	m.stateTransitions.WithLabelValues(from, to, result).Inc()
 }
